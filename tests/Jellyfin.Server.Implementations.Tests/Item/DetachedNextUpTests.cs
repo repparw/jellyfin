@@ -1,11 +1,14 @@
 using System;
+using System.Linq;
 using Emby.Server.Implementations.Data;
 using Jellyfin.Database.Implementations;
 using Jellyfin.Database.Implementations.Entities;
 using Jellyfin.Server.Implementations.Item;
 using MediaBrowser.Controller.Entities;
 using MediaBrowser.Controller.Entities.TV;
+using MediaBrowser.Model.Entities;
 using Xunit;
+using LinkedChildType = Jellyfin.Database.Implementations.Entities.LinkedChildType;
 
 namespace Jellyfin.Server.Implementations.Tests.Item;
 
@@ -38,7 +41,7 @@ public sealed class DetachedNextUpTests : SqliteDbTestFixture
         AddEpisode(context, "group-en-library", 4, missing: true);
         var next = AddEpisode(context, "group-en-library", 5);
         AddHistory(context, identity + "001003");
-        AddHistory(context, identity + "001002", days: 1);
+        AddHistory(context, identity + "001002", days: -1);
         context.SaveChanges();
 
         var query = new InternalItemsQuery(_user) { TopParentIds = [_library] };
@@ -109,6 +112,7 @@ public sealed class DetachedNextUpTests : SqliteDbTestFixture
         context.SaveChanges();
 
         Assert.Empty(_service.GetNextUpSeriesKeys(new InternalItemsQuery(_user) { TopParentIds = [_library] }, DateTime.MinValue));
+        Assert.Null(_service.GetNextUpEpisodesBatch(new InternalItemsQuery(_user), ["one"], false, false)["one"].DetachedPosition);
     }
 
     [Fact]
@@ -154,6 +158,110 @@ public sealed class DetachedNextUpTests : SqliteDbTestFixture
         Assert.Equal(["new"], _service.GetNextUpSeriesKeys(query, DateTime.MinValue));
     }
 
+    [Fact]
+    public void SingleSeries_UsesTheDetachedPosition()
+    {
+        using var context = CreateDbContext();
+        AddSeries(context, "show", "Tvdb", "123456");
+        AddEpisode(context, "show", 1);
+        AddHistory(context, "123456001004");
+        var next = AddEpisode(context, "show", 5);
+        context.SaveChanges();
+
+        // The request for a single series skips GetNextUpSeriesKeys
+        Assert.Equal(next, _service.GetNextUpEpisodesBatch(new InternalItemsQuery(_user), ["show"], false, false)["show"].NextUp?.Id);
+    }
+
+    [Fact]
+    public void OlderDetachedPlay_DoesNotReplaceNewerProgress()
+    {
+        using var context = CreateDbContext();
+        AddSeries(context, "show", "Tvdb", "123456");
+        AddHistory(context, "123456002001");
+        var last = AddEpisode(context, "show", 1);
+        AddHistory(context, "attached", days: 1, item: last);
+        var next = AddEpisode(context, "show", 2);
+        context.SaveChanges();
+
+        var query = new InternalItemsQuery(_user) { TopParentIds = [_library] };
+        var keys = _service.GetNextUpSeriesKeys(query, DateTime.MinValue);
+        var batch = _service.GetNextUpEpisodesBatch(query, keys, false, false)["show"];
+        Assert.Equal(last, batch.LastWatched?.Id);
+        Assert.Null(batch.DetachedPosition);
+        Assert.Equal(next, batch.NextUp?.Id);
+    }
+
+    [Fact]
+    public void SeriesStartedAgain_ContinuesAfterTheLastDetachedPlay()
+    {
+        using var context = CreateDbContext();
+        AddSeries(context, "show", "Tvdb", "123456");
+        AddHistory(context, "123456005010");
+        AddHistory(context, "123456001001", days: 1);
+        var next = AddEpisode(context, "show", 2);
+        context.SaveChanges();
+
+        var query = new InternalItemsQuery(_user) { TopParentIds = [_library] };
+        var keys = _service.GetNextUpSeriesKeys(query, DateTime.MinValue);
+        var batch = _service.GetNextUpEpisodesBatch(query, keys, false, false)["show"];
+        Assert.Equal((1, 1, PlayedAt.AddDays(1)), batch.DetachedPosition);
+        Assert.Equal(next, batch.NextUp?.Id);
+    }
+
+    [Fact]
+    public void NewerPlayOfAnAlternateVersion_ReplacesTheDetachedPosition()
+    {
+        using var context = CreateDbContext();
+        AddSeries(context, "show", "Tvdb", "123456");
+        AddHistory(context, "123456002001");
+        var last = AddEpisode(context, "show", 1);
+        var alternate = AddEpisode(context, "show", 1);
+        context.BaseItems.Local.Single(i => i.Id.Equals(alternate)).PrimaryVersionId = last;
+        context.LinkedChildren.Add(new LinkedChildEntity { ParentId = last, ChildId = alternate, ChildType = LinkedChildType.LocalAlternateVersion });
+        AddHistory(context, "alternate", days: 1, item: alternate);
+        var next = AddEpisode(context, "show", 2);
+        context.SaveChanges();
+
+        var batch = _service.GetNextUpEpisodesBatch(new InternalItemsQuery(_user), ["show"], false, false)["show"];
+        Assert.Equal(last, batch.LastWatched?.Id);
+        Assert.Equal(next, batch.NextUp?.Id);
+    }
+
+    [Fact]
+    public void NewerPlayOfAHiddenEpisode_KeepsTheDetachedPosition()
+    {
+        using var context = CreateDbContext();
+        AddSeries(context, "show", "Tvdb", "123456");
+        AddEpisode(context, "show", 1);
+        AddHistory(context, "123456001004");
+        var hidden = AddEpisode(context, "show", 5);
+        context.BaseItems.Local.Single(i => i.Id.Equals(hidden)).InheritedParentalRatingValue = 18;
+        AddHistory(context, "attached", days: 1, item: hidden);
+        var next = AddEpisode(context, "show", 6);
+        context.SaveChanges();
+
+        var query = new InternalItemsQuery(_user) { TopParentIds = [_library], MaxParentalRating = new ParentalRatingScore(12, null) };
+        var batch = _service.GetNextUpEpisodesBatch(query, _service.GetNextUpSeriesKeys(query, DateTime.MinValue), false, false)["show"];
+        Assert.Equal((1, 4, PlayedAt), batch.DetachedPosition);
+        Assert.Equal(next, batch.NextUp?.Id);
+    }
+
+    [Fact]
+    public void SpecialWatchedLater_KeepsTheDetachedPosition()
+    {
+        using var context = CreateDbContext();
+        AddSeries(context, "show", "Tvdb", "123456");
+        AddEpisode(context, "show", 1);
+        AddHistory(context, "123456001004");
+        AddHistory(context, "attached", days: 1, item: AddEpisode(context, "show", 2, season: 0));
+        var next = AddEpisode(context, "show", 5);
+        context.SaveChanges();
+
+        var batch = _service.GetNextUpEpisodesBatch(new InternalItemsQuery(_user), ["show"], true, false)["show"];
+        Assert.Equal((1, 4, PlayedAt), batch.DetachedPosition);
+        Assert.Equal(next, batch.NextUp?.Id);
+    }
+
     private Guid AddSeries(JellyfinDbContext context, string key, string provider, string identity, Guid? library = null)
     {
         var series = new BaseItemEntity
@@ -168,7 +276,7 @@ public sealed class DetachedNextUpTests : SqliteDbTestFixture
         return series.Id;
     }
 
-    private Guid AddEpisode(JellyfinDbContext context, string key, int number, bool missing = false)
+    private Guid AddEpisode(JellyfinDbContext context, string key, int number, bool missing = false, int season = 1)
     {
         var id = Guid.NewGuid();
         context.BaseItems.Add(new BaseItemEntity
@@ -178,7 +286,7 @@ public sealed class DetachedNextUpTests : SqliteDbTestFixture
             TopParentId = _library,
             SeriesPresentationUniqueKey = key,
             PresentationUniqueKey = id.ToString("N"),
-            ParentIndexNumber = 1,
+            ParentIndexNumber = season,
             IndexNumber = number,
             IsVirtualItem = missing
         });

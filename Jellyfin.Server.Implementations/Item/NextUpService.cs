@@ -70,10 +70,10 @@ public class NextUpService : INextUpService
             query = query.Take(filter.Limit.Value);
         }
 
-        var detached = GetDetachedHistory(context, filter, dateCutoff);
+        var detached = GetDetachedHistory(context, filter.User.Id, filter.TopParentIds, dateCutoff);
         if (detached.Count == 0)
         {
-            return query.Select(x => x.Key).ToArray();
+            return new SeriesKeys(query.Select(x => x.Key).ToArray(), filter.User.Id, detached);
         }
 
         var dates = query.ToDictionary(x => x.Key, x => x.Date);
@@ -90,10 +90,10 @@ public class NextUpService : INextUpService
     }
 
     private Dictionary<string, (int Season, int Episode, DateTime Date)> GetDetachedHistory(
-        JellyfinDbContext context, InternalItemsQuery filter, DateTime dateCutoff)
+        JellyfinDbContext context, Guid userId, Guid[]? topParentIds, DateTime dateCutoff)
     {
         var history = context.UserData.AsNoTracking()
-            .Where(u => u.ItemId == EF.Constant(BaseItemRepository.PlaceholderId) && u.UserId == filter.User!.Id)
+            .Where(u => u.ItemId == EF.Constant(BaseItemRepository.PlaceholderId) && u.UserId == userId)
             .Where(u => u.Played && u.LastPlayedDate >= dateCutoff)
             .Select(u => new { u.CustomDataKey, u.LastPlayedDate });
 
@@ -122,7 +122,7 @@ public class NextUpService : INextUpService
         }
 
         var result = new Dictionary<string, (int Season, int Episode, DateTime Date)>();
-        if (byIdentity.Count == 0 || filter.TopParentIds.Length == 0)
+        if (byIdentity.Count == 0 || topParentIds?.Length == 0)
         {
             return result;
         }
@@ -145,7 +145,7 @@ public class NextUpService : INextUpService
 #pragma warning restore CA1304, CA1311
 
         var resets = context.CustomItemDisplayPreferences.AsNoTracking()
-            .Where(p => p.UserId == filter.User!.Id && p.Client == "Jellyfin.NextUp" && p.Key == "ResetAt")
+            .Where(p => p.UserId == userId && p.Client == "Jellyfin.NextUp" && p.Key == "ResetAt")
             .Join(series, p => p.ItemId, s => s.Id, (p, s) => new { s.PresentationUniqueKey, p.Value })
             .AsEnumerable()
             .GroupBy(p => p.PresentationUniqueKey!)
@@ -157,7 +157,7 @@ public class NextUpService : INextUpService
         {
             var key = group.First().PresentationUniqueKey!;
             if (!byIdentity.TryGetValue(group.Key, out var positions)
-                || group.Any(x => x.PresentationUniqueKey != key || !x.TopParentId.HasValue || !filter.TopParentIds.Contains(x.TopParentId.Value)))
+                || group.Any(x => x.PresentationUniqueKey != key || !x.TopParentId.HasValue || topParentIds?.Contains(x.TopParentId.Value) == false))
             {
                 continue;
             }
@@ -165,7 +165,7 @@ public class NextUpService : INextUpService
             var reset = resets.GetValueOrDefault(key);
             foreach (var position in positions)
             {
-                if (position.Date > reset && position.CompareTo(result.GetValueOrDefault(key)) > 0)
+                if (position.Date > reset && IsLater(position, result.GetValueOrDefault(key)))
                 {
                     result[key] = position;
                 }
@@ -174,6 +174,10 @@ public class NextUpService : INextUpService
 
         return result;
     }
+
+    // The user may have started the series again, so of the deleted episodes the last play counts and not the furthest one.
+    private static bool IsLater((int Season, int Episode, DateTime Date) play, (int Season, int Episode, DateTime Date) other)
+        => (play.Date, play.Season, play.Episode).CompareTo((other.Date, other.Season, other.Episode)) > 0;
 
     /// <inheritdoc />
     public IReadOnlyDictionary<string, NextUpEpisodeBatchResult> GetNextUpEpisodesBatch(
@@ -222,6 +226,18 @@ public class NextUpService : INextUpService
             .DistinctBy(e => e.SeriesPresentationUniqueKey)
             .ToDictionary(e => e.SeriesPresentationUniqueKey!, e => e.Id);
 
+        // Access filtering leaves only primaries in the base query, but a play can be recorded
+        // against any version, so each row is attributed to its group's primary before the join.
+        var playedByGroupPrimary = context.UserData
+            .AsNoTracking()
+            .Where(ud => ud.ItemId != EF.Constant(BaseItemRepository.PlaceholderId))
+            .Where(ud => ud.Played)
+            .Join(
+                context.BaseItems.AsNoTracking(),
+                ud => ud.ItemId,
+                bi => bi.Id,
+                (ud, bi) => new { ud.UserId, ItemId = bi.PrimaryVersionId ?? bi.Id, ud.LastPlayedDate });
+
         Dictionary<string, Guid> lastWatchedByDateInfo = new();
         if (includeWatchedForRewatching)
         {
@@ -235,18 +251,6 @@ public class NextUpService : INextUpService
             // Use an explicit Join (INNER JOIN) instead of SelectMany on a collection navigation.
             // SelectMany on UserData with a correlated Where would translate to APPLY,
             // which SQLite does not support.
-            // Access filtering leaves only primaries in the base query, but a play can be recorded
-            // against any version, so each row is attributed to its group's primary before the join.
-            var playedByGroupPrimary = context.UserData
-                .AsNoTracking()
-                .Where(ud => ud.ItemId != EF.Constant(BaseItemRepository.PlaceholderId))
-                .Where(ud => ud.Played)
-                .Join(
-                    context.BaseItems.AsNoTracking(),
-                    ud => ud.ItemId,
-                    bi => bi.Id,
-                    (ud, bi) => new { ud.UserId, ItemId = bi.PrimaryVersionId ?? bi.Id, ud.LastPlayedDate });
-
             var playedWithDates = lastWatchedByDateBase
                 .Join(
                     playedByGroupPrimary,
@@ -307,13 +311,32 @@ public class NextUpService : INextUpService
             }
         }
 
-        var detached = seriesKeys is SeriesKeys keys && keys.UserId == userId ? keys.Detached : null;
-        if (detached is not null)
+        // A request for a single series does not come from GetNextUpSeriesKeys
+        var detached = seriesKeys is SeriesKeys keys && keys.UserId == userId
+            ? keys.Detached
+            : GetDetachedHistory(context, userId, null, DateTime.MinValue);
+        var detachedKeys = seriesKeys.Where(detached.ContainsKey).ToArray();
+        if (detachedKeys.Length > 0)
         {
-            foreach (var (key, position) in detached)
+            var lastPlayedDates = lastWatchedBase
+                .WhereOneOrMany(detachedKeys, e => e.SeriesPresentationUniqueKey!)
+                .Join(
+                    playedByGroupPrimary,
+                    e => new { UserId = userId, ItemId = e.Id },
+                    ud => new { ud.UserId, ud.ItemId },
+                    (e, ud) => new { e.SeriesPresentationUniqueKey, ud.LastPlayedDate })
+                .GroupBy(e => e.SeriesPresentationUniqueKey)
+                .Select(g => new { g.Key, Date = g.Max(e => e.LastPlayedDate) })
+                .ToDictionary(e => e.Key!, e => e.Date ?? DateTime.MinValue);
+
+            foreach (var key in detachedKeys)
             {
+                var position = detached[key];
                 var previous = positionLookup.GetValueOrDefault(key);
-                if ((position.Season, position.Episode).CompareTo(previous) > 0)
+
+                // The user cannot unmark a deleted episode, so any newer play has to be able to replace it
+                if ((position.Season, position.Episode).CompareTo(previous) > 0
+                    && position.Date > lastPlayedDates.GetValueOrDefault(key))
                 {
                     positionLookup[key] = (position.Season, position.Episode);
                     lastWatchedInfo.Remove(key);
@@ -446,7 +469,7 @@ public class NextUpService : INextUpService
                 }
             }
 
-            if (batchResult.LastWatched is null && detached is not null && detached.TryGetValue(seriesKey, out var position))
+            if (batchResult.LastWatched is null && detached.TryGetValue(seriesKey, out var position))
             {
                 batchResult.DetachedPosition = position;
             }
